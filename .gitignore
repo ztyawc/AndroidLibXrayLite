@@ -13,8 +13,11 @@ binary*.go
 conf/demo/
 demo/
 
-# Ignore asset files
-assets/
+# Ignore generated asset files except the three GeoIP datasets bundled in APKs.
+assets/*
+!assets/geoip.dat
+!assets/geosite.dat
+!assets/geoip-only-cn-private.dat
 
 # Ignore V2Ray library files
 libv2ray*.[a|j]ar
@@ -32,6 +35,7 @@ libv2ray*.[a|j]ar
 
 # Ignore build and log directories
 build/
+.build/
 logs/
 
 # Ignore macOS files

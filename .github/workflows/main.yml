@@ -45,14 +45,9 @@ jobs:
           --install "ndk;29.0.14206865"
         echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> $GITHUB_ENV
 
-    - name: Build
+    - name: Build patched Android library
       run: |
-         mkdir -p assets data
-         bash gen_assets.sh download
-         cp -v data/*.dat assets/
-         gomobile init
-         go mod tidy
-         gomobile bind -v -androidapi 24 -trimpath -ldflags='-s -w -buildid= -checklinkname=0' ./
+         OUTPUT_AAR="$GITHUB_WORKSPACE/libv2ray.aar" bash scripts/build-libv2ray-arm64.sh
  
     - name: Upload build artifacts
       if: github.event.inputs.release_tag == ''

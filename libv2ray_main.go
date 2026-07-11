@@ -282,23 +282,65 @@ func (x *CoreController) doStartLoop(configContent string) error {
 	return nil
 }
 
+func newDelayTestTransport(inst *core.Instance) *http.Transport {
+	return &http.Transport{
+		TLSHandshakeTimeout: 6 * time.Second,
+		// The first sample establishes the tunnel; the second measures a healthy
+		// reused tunnel, matching v2rayNG's established latency semantics.
+		DisableKeepAlives: false,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dest, err := corenet.ParseDestination(fmt.Sprintf("%s:%s", network, addr))
+			if err != nil {
+				return nil, err
+			}
+			conn, err := core.Dial(ctx, inst, dest)
+			if err != nil {
+				return nil, err
+			}
+			return &delayTestConn{Conn: conn}, nil
+		},
+	}
+}
+
+// delayTestConn fixes the byte count reported by Xray's in-memory pipe when
+// a stale tunnel is closed. No bytes reach the proxy in this case, so returning
+// zero lets net/http safely retry the replayable delay-test GET on a new tunnel.
+type delayTestConn struct {
+	net.Conn
+}
+
+func (c *delayTestConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	if err != nil && errors.Is(err, io.ErrClosedPipe) {
+		return 0, err
+	}
+	return n, err
+}
+
+func drainAndCloseResponseBody(resp *http.Response) error {
+	if resp == nil || resp.Body == nil {
+		return nil
+	}
+
+	_, readErr := io.Copy(io.Discard, resp.Body)
+	closeErr := resp.Body.Close()
+	if readErr != nil {
+		return fmt.Errorf("failed to read response body: %w", readErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("failed to close response body: %w", closeErr)
+	}
+	return nil
+}
+
 // measureInstDelay measures the delay for an instance to a given URL
 func measureInstDelay(ctx context.Context, inst *core.Instance, url string) (int64, error) {
 	if inst == nil {
 		return -1, errors.New("core instance is nil")
 	}
 
-	tr := &http.Transport{
-		TLSHandshakeTimeout: 6 * time.Second,
-		DisableKeepAlives:   false,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			dest, err := corenet.ParseDestination(fmt.Sprintf("%s:%s", network, addr))
-			if err != nil {
-				return nil, err
-			}
-			return core.Dial(ctx, inst, dest)
-		},
-	}
+	tr := newDelayTestTransport(inst)
+	defer tr.CloseIdleConnections()
 
 	client := &http.Client{
 		Transport: tr,
@@ -307,11 +349,6 @@ func measureInstDelay(ctx context.Context, inst *core.Instance, url string) (int
 
 	if url == "" {
 		url = "https://www.google.com/generate_204"
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return -1, fmt.Errorf("failed to create HTTP request: %w", err)
 	}
 
 	var minDuration int64 = -1
@@ -332,6 +369,11 @@ func measureInstDelay(ctx context.Context, inst *core.Instance, url string) (int
 			// Continue execution
 		}
 
+		req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+		if err != nil {
+			return -1, fmt.Errorf("failed to create HTTP request: %w", err)
+		}
+
 		start := time.Now()
 		resp, err := client.Do(req)
 		if err != nil {
@@ -339,21 +381,17 @@ func measureInstDelay(ctx context.Context, inst *core.Instance, url string) (int
 			continue
 		}
 
-		// Ensure response body is closed
-		defer func(resp *http.Response) {
-			if resp != nil && resp.Body != nil {
-				resp.Body.Close()
-			}
-		}(resp)
-
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
-			lastErr = fmt.Errorf("invalid status: %s", resp.Status)
+			if err := drainAndCloseResponseBody(resp); err != nil {
+				lastErr = err
+			} else {
+				lastErr = fmt.Errorf("invalid status: %s", resp.Status)
+			}
 			continue
 		}
 
-		// Handle possible errors when reading response body
-		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
-			lastErr = fmt.Errorf("failed to read response body: %w", err)
+		if err := drainAndCloseResponseBody(resp); err != nil {
+			lastErr = err
 			continue
 		}
 

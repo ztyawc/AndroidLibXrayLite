@@ -1,0 +1,710 @@
+diff --git a/infra/conf/socks.go b/infra/conf/socks.go
+index 828584f1..e3b17564 100644
+--- a/infra/conf/socks.go
++++ b/infra/conf/socks.go
+@@ -11,8 +11,9 @@ import (
+ )
+ 
+ type SocksAccount struct {
+-	Username string `json:"user"`
+-	Password string `json:"pass"`
++	Username     string  `json:"user"`
++	Password     string  `json:"pass"`
++	CmccProtocol *string `json:"cmccProtocol"`
+ }
+ 
+ func (v *SocksAccount) Build() *socks.Account {
+@@ -75,17 +76,25 @@ type SocksRemoteConfig struct {
+ }
+ 
+ type SocksClientConfig struct {
+-	Address  *Address             `json:"address"`
+-	Port     uint16               `json:"port"`
+-	Level    uint32               `json:"level"`
+-	Email    string               `json:"email"`
+-	Username string               `json:"user"`
+-	Password string               `json:"pass"`
+-	Servers  []*SocksRemoteConfig `json:"servers"`
++	Address      *Address             `json:"address"`
++	Port         uint16               `json:"port"`
++	Level        uint32               `json:"level"`
++	Email        string               `json:"email"`
++	Username     string               `json:"user"`
++	Password     string               `json:"pass"`
++	CmccProtocol *string              `json:"cmccProtocol"`
++	Servers      []*SocksRemoteConfig `json:"servers"`
+ }
+ 
+ func (v *SocksClientConfig) Build() (proto.Message, error) {
+ 	config := new(socks.ClientConfig)
++	defaultCmccEmail, err := socks.CMCCProtocolEmailFromConfig(v.CmccProtocol)
++	if err != nil {
++		return nil, errors.New("invalid SOCKS cmccProtocol").Base(err)
++	}
++	if defaultCmccEmail != "" && v.Address != nil && (v.Username == "" || v.Password == "") {
++		return nil, errors.New("SOCKS cmccProtocol requires a username and password")
++	}
+ 	if v.Address != nil {
+ 		v.Servers = []*SocksRemoteConfig{
+ 			{
+@@ -127,6 +136,25 @@ func (v *SocksClientConfig) Build() (proto.Message, error) {
+ 					return nil, errors.New("failed to parse socks account").Base(err).AtError()
+ 				}
+ 			}
++			cmccEmail, err := socks.CMCCProtocolEmailFromConfig(account.CmccProtocol)
++			if err != nil {
++				return nil, errors.New("invalid SOCKS cmccProtocol").Base(err)
++			}
++			if defaultCmccEmail != "" && cmccEmail != "" && defaultCmccEmail != cmccEmail {
++				return nil, errors.New("conflicting SOCKS cmccProtocol values")
++			}
++			if cmccEmail == "" {
++				cmccEmail = defaultCmccEmail
++			}
++			if cmccEmail != "" {
++				if account.Username == "" || account.Password == "" {
++					return nil, errors.New("SOCKS cmccProtocol requires a username and password")
++				}
++				// ClientConfig has no private-auth field. Keep the mode with the
++				// existing per-user metadata so the SOCKS client can select it after
++				// protocol.User is converted to protocol.MemoryUser.
++				user.Email = cmccEmail
++			}
+ 			user.Account = serial.ToTypedMessage(account.Build())
+ 			server.User = user
+ 			break
+diff --git a/infra/conf/socks_test.go b/infra/conf/socks_test.go
+index d94802ec..94afcd4e 100644
+--- a/infra/conf/socks_test.go
++++ b/infra/conf/socks_test.go
+@@ -109,5 +109,65 @@ func TestSocksOutboundConfig(t *testing.T) {
+ 				},
+ 			},
+ 		},
++		{
++			Input: `{
++				"servers": [{
++					"address": "127.0.0.1",
++					"port": 1234,
++					"users": [
++						{"user": "test user", "pass": "test pass", "email": "test@email.com", "cmccProtocol": "0x80"}
++					]
++				}]
++			}`,
++			Parser: loadJSON(creator),
++			Output: &socks.ClientConfig{
++				Server: &protocol.ServerEndpoint{
++					Address: &net.IPOrDomain{
++						Address: &net.IPOrDomain_Ip{
++							Ip: []byte{127, 0, 0, 1},
++						},
++					},
++					Port: 1234,
++					User: &protocol.User{
++						Email: "__xray_cmcc_socks_protocol=0x80",
++						Account: serial.ToTypedMessage(&socks.Account{
++							Username: "test user",
++							Password: "test pass",
++						}),
++					},
++				},
++			},
++		},
+ 	})
+ }
++
++func TestSocksOutboundCMCCProtocolValidation(t *testing.T) {
++	creator := func() Buildable {
++		return new(SocksClientConfig)
++	}
++	parser := loadJSON(creator)
++
++	for _, value := range []string{"", "0x81", "0X80"} {
++		input := `{
++			"servers": [{
++				"address": "127.0.0.1",
++				"port": 1234,
++				"users": [{"user": "test user", "pass": "test pass", "cmccProtocol": "` + value + `"}]
++			}]
++		}`
++		if _, err := parser(input); err == nil {
++			t.Fatalf("cmccProtocol %q unexpectedly succeeded", value)
++		}
++	}
++
++	input := `{
++		"servers": [{
++			"address": "127.0.0.1",
++			"port": 1234,
++			"users": [{"user": "", "pass": "test pass", "cmccProtocol": "0x80"}]
++		}]
++	}`
++	if _, err := parser(input); err == nil {
++		t.Fatal("CMCC SOCKS without a username unexpectedly succeeded")
++	}
++}
+diff --git a/proxy/socks/client.go b/proxy/socks/client.go
+index eac3f35b..7140fa57 100644
+--- a/proxy/socks/client.go
++++ b/proxy/socks/client.go
+@@ -2,6 +2,7 @@ package socks
+ 
+ import (
+ 	"context"
++	"io"
+ 	"time"
+ 
+ 	"github.com/xtls/xray-core/common"
+@@ -53,12 +54,26 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
+ 		return errors.New("target not specified.")
+ 	}
+ 	ob.Name = "socks"
+-	ob.CanSpliceCopy = 2
+ 	// Destination of the inner request.
+ 	destination := ob.Target
+ 
+ 	// Outbound server.
+ 	server := c.server
++	var cmccMode cmccProtocol
++	var useCMCC bool
++	if server.User != nil {
++		cmccMode, useCMCC = cmccProtocolFromEmail(server.User.Email)
++	}
++	if useCMCC {
++		// The XOR writer has to see every client-to-server byte. Mark this
++		// outbound as non-spliceable so kernel zero-copy cannot bypass it.
++		ob.CanSpliceCopy = 3
++		if destination.Network == net.Network_UDP {
++			return errors.New("CMCC SOCKS does not support UDP ASSOCIATE")
++		}
++	} else {
++		ob.CanSpliceCopy = 2
++	}
+ 	dest := server.Destination
+ 	// Connection to the outbound server.
+ 	var conn stat.Connection
+@@ -103,7 +118,14 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
+ 	if err := conn.SetDeadline(time.Now().Add(p.Timeouts.Handshake)); err != nil {
+ 		errors.LogInfoInner(ctx, err, "failed to set deadline for handshake")
+ 	}
+-	udpRequest, err := ClientHandshake(request, conn, conn)
++	var udpRequest *protocol.RequestHeader
++	var err error
++	if useCMCC {
++		var writer io.Writer = cmccXORWriter{Writer: conn}
++		udpRequest, err = cmccClientHandshake(request, conn, writer, cmccMode)
++	} else {
++		udpRequest, err = ClientHandshake(request, conn, conn)
++	}
+ 	if err != nil {
+ 		return errors.New("failed to establish connection to server").AtWarning().Base(err)
+ 	}
+@@ -136,10 +158,15 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
+ 	if request.Command == protocol.RequestCommandTCP {
+ 		requestFunc = func() error {
+ 			defer timer.SetTimeout(p.Timeouts.DownlinkOnly)
++			if useCMCC {
++				return buf.Copy(link.Reader, buf.NewWriter(cmccXORWriter{Writer: conn}), buf.UpdateActivity(timer))
++			}
+ 			return buf.Copy(link.Reader, buf.NewWriter(conn), buf.UpdateActivity(timer))
+ 		}
+ 		responseFunc = func() error {
+-			ob.CanSpliceCopy = 1
++			if !useCMCC {
++				ob.CanSpliceCopy = 1
++			}
+ 			defer timer.SetTimeout(p.Timeouts.UplinkOnly)
+ 			return buf.Copy(buf.NewReader(conn), link.Writer, buf.UpdateActivity(timer))
+ 		}
+diff --git a/proxy/socks/cmcc.go b/proxy/socks/cmcc.go
+new file mode 100644
+index 00000000..63f2db15
+--- /dev/null
++++ b/proxy/socks/cmcc.go
+@@ -0,0 +1,195 @@
++package socks
++
++import (
++	"crypto/hmac"
++	"crypto/md5" // #nosec G501 -- the private 0x82 protocol explicitly requires MD5.
++	"crypto/sha256"
++	"encoding/hex"
++	"io"
++
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/protocol"
++)
++
++type cmccProtocol byte
++
++const (
++	cmccProtocol80 cmccProtocol = 0x80
++	cmccProtocol82 cmccProtocol = 0x82
++
++	cmccProtocolEmailPrefix = "__xray_cmcc_socks_protocol="
++)
++
++var cmcc82FixedData = [...]byte{
++	0x14, 0x01, 0x01, 0x01, 0x02, 0x04, 0x00, 0x00, 0x00, 0x00,
++	0x03, 0x02, 0x27, 0x10, 0x04, 0x01, 0x01, 0x05, 0x02, 0x00, 0x04,
++}
++
++// CMCCProtocolEmailFromConfig validates a private SOCKS authentication mode
++// and returns the internal User.Email marker used to pass it to ClientConfig.
++// A nil value means that ordinary SOCKS must be used.
++func CMCCProtocolEmailFromConfig(value *string) (string, error) {
++	if value == nil {
++		return "", nil
++	}
++
++	switch *value {
++	case "0x80":
++		return cmccProtocolEmailPrefix + "0x80", nil
++	case "0x82":
++		return cmccProtocolEmailPrefix + "0x82", nil
++	default:
++		return "", errors.New("unsupported value: ", *value, "; expected 0x80 or 0x82")
++	}
++}
++
++func cmccProtocolFromEmail(email string) (cmccProtocol, bool) {
++	switch email {
++	case cmccProtocolEmailPrefix + "0x80":
++		return cmccProtocol80, true
++	case cmccProtocolEmailPrefix + "0x82":
++		return cmccProtocol82, true
++	default:
++		return 0, false
++	}
++}
++
++// cmccXORWriter applies the protocol's client-to-server-only obfuscation. It
++// transforms in place and restores the caller's buffer before returning so it
++// can be used directly by buf.Copy without an extra connection or copy layer.
++type cmccXORWriter struct {
++	io.Writer
++}
++
++func (w cmccXORWriter) Write(payload []byte) (int, error) {
++	for i := range payload {
++		payload[i] ^= 0xff
++	}
++	n, err := w.Writer.Write(payload)
++	for i := range payload {
++		payload[i] ^= 0xff
++	}
++	return n, err
++}
++
++func cmccClientHandshake(request *protocol.RequestHeader, reader io.Reader, writer io.Writer, mode cmccProtocol) (*protocol.RequestHeader, error) {
++	if request.Command == protocol.RequestCommandUDP {
++		return nil, errors.New("CMCC SOCKS does not support UDP ASSOCIATE")
++	}
++	if request.User == nil {
++		return nil, errors.New("CMCC SOCKS requires a user account")
++	}
++
++	account, ok := request.User.Account.(*Account)
++	if !ok {
++		return nil, errors.New("CMCC SOCKS requires a SOCKS account")
++	}
++
++	if err := buf.WriteAllBytes(writer, []byte{socks5Version, 0x01, byte(mode)}, nil); err != nil {
++		return nil, err
++	}
++
++	methodReplyLength := 2
++	challengeOffset := 1
++	if mode == cmccProtocol82 {
++		methodReplyLength = 6
++		challengeOffset = 2
++	}
++	methodReply := make([]byte, methodReplyLength)
++	if _, err := io.ReadFull(reader, methodReply); err != nil {
++		return nil, err
++	}
++	if methodReply[0] != socks5Version {
++		return nil, errors.New("unexpected CMCC SOCKS server version: ", methodReply[0]).AtWarning()
++	}
++	if mode == cmccProtocol82 && methodReply[1] != byte(mode) {
++		return nil, errors.New("unexpected CMCC SOCKS auth method: ", methodReply[1]).AtWarning()
++	}
++
++	authRequest, err := cmccAuthenticationRequest(mode, account.Username, account.Password, methodReply[challengeOffset:])
++	if err != nil {
++		return nil, err
++	}
++	if err := buf.WriteAllBytes(writer, authRequest, nil); err != nil {
++		return nil, err
++	}
++
++	authReply := make([]byte, 2)
++	if _, err := io.ReadFull(reader, authReply); err != nil {
++		return nil, err
++	}
++	if authReply[0] != 0x01 || authReply[1] != 0x00 {
++		return nil, errors.New("CMCC SOCKS server rejects account: ", authReply[1])
++	}
++
++	requestBuffer := buf.New()
++	defer requestBuffer.Release()
++	commonRequest := []byte{socks5Version, byte(cmdTCPConnect), 0x00 /* reserved */}
++	if _, err := requestBuffer.Write(commonRequest); err != nil {
++		return nil, err
++	}
++	if err := addrParser.WriteAddressPort(requestBuffer, request.Address, request.Port); err != nil {
++		return nil, err
++	}
++	if err := buf.WriteAllBytes(writer, requestBuffer.Bytes(), nil); err != nil {
++		return nil, err
++	}
++
++	responseHeader := make([]byte, 3)
++	if _, err := io.ReadFull(reader, responseHeader); err != nil {
++		return nil, err
++	}
++	if responseHeader[0] != socks5Version {
++		return nil, errors.New("unexpected CMCC SOCKS response version: ", responseHeader[0]).AtWarning()
++	}
++	if responseHeader[1] != 0x00 {
++		return nil, errors.New("CMCC SOCKS server rejects request: ", responseHeader[1])
++	}
++
++	responseBuffer := buf.New()
++	defer responseBuffer.Release()
++	if _, _, err := addrParser.ReadAddressPort(responseBuffer, reader); err != nil {
++		return nil, err
++	}
++	return nil, nil
++}
++
++func cmccAuthenticationRequest(mode cmccProtocol, username, password string, challenge []byte) ([]byte, error) {
++	if len(username) == 0 || len(username) > 255 {
++		return nil, errors.New("invalid CMCC SOCKS username length")
++	}
++	if password == "" {
++		return nil, errors.New("CMCC SOCKS password is empty")
++	}
++
++	key := username + password
++	switch mode {
++	case cmccProtocol80:
++		if len(challenge) != 1 {
++			return nil, errors.New("invalid CMCC 0x80 challenge length")
++		}
++	case cmccProtocol82:
++		if len(challenge) != 4 {
++			return nil, errors.New("invalid CMCC 0x82 challenge length")
++		}
++		passwordMD5 := md5.Sum([]byte(password))
++		key = username + hex.EncodeToString(passwordMD5[:])
++	default:
++		return nil, errors.New("unsupported CMCC SOCKS auth method: ", byte(mode))
++	}
++
++	mac := hmac.New(sha256.New, []byte(key))
++	_, _ = mac.Write(challenge)
++	digest := mac.Sum(nil)
++
++	request := make([]byte, 0, 1+1+len(username)+1+len(digest)+len(cmcc82FixedData))
++	request = append(request, 0x01, byte(len(username)))
++	request = append(request, username...)
++	request = append(request, byte(len(digest)))
++	request = append(request, digest...)
++	if mode == cmccProtocol82 {
++		request = append(request, cmcc82FixedData[:]...)
++	}
++	return request, nil
++}
+diff --git a/proxy/socks/cmcc_test.go b/proxy/socks/cmcc_test.go
+new file mode 100644
+index 00000000..c925b7a2
+--- /dev/null
++++ b/proxy/socks/cmcc_test.go
+@@ -0,0 +1,285 @@
++package socks
++
++import (
++	"bytes"
++	"fmt"
++	"io"
++	gonet "net"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/protocol"
++)
++
++const (
++	cmccTestUsername = "test-user"
++	cmccTestPassword = "test-pass"
++)
++
++func TestCMCCProtocolEmailFromConfig(t *testing.T) {
++	marker, err := CMCCProtocolEmailFromConfig(nil)
++	if err != nil || marker != "" {
++		t.Fatalf("nil cmccProtocol = (%q, %v), want (empty, nil)", marker, err)
++	}
++
++	for _, value := range []string{"0x80", "0x82"} {
++		value := value
++		marker, err := CMCCProtocolEmailFromConfig(&value)
++		if err != nil {
++			t.Fatalf("cmccProtocol %q failed: %v", value, err)
++		}
++		if marker != cmccProtocolEmailPrefix+value {
++			t.Fatalf("cmccProtocol %q marker = %q", value, marker)
++		}
++		if _, ok := cmccProtocolFromEmail(marker); !ok {
++			t.Fatalf("cmccProtocol marker %q was not recognized", marker)
++		}
++	}
++
++	for _, value := range []string{"", "80", "0x81", "0X80"} {
++		value := value
++		if _, err := CMCCProtocolEmailFromConfig(&value); err == nil {
++			t.Fatalf("cmccProtocol %q unexpectedly succeeded", value)
++		}
++	}
++	if _, ok := cmccProtocolFromEmail("ordinary@example.com"); ok {
++		t.Fatal("ordinary SOCKS email must not enable CMCC mode")
++	}
++}
++
++func TestCMCCAuthenticationRequests(t *testing.T) {
++	request80, err := cmccAuthenticationRequest(cmccProtocol80, cmccTestUsername, cmccTestPassword, []byte{0x7a})
++	if err != nil {
++		t.Fatal(err)
++	}
++	want80 := []byte{
++		0x01, 0x09, 't', 'e', 's', 't', '-', 'u', 's', 'e', 'r', 0x20,
++		0x1e, 0x7b, 0xc0, 0x68, 0x57, 0x04, 0x58, 0x14,
++		0xb6, 0x32, 0x36, 0xa3, 0x42, 0xb2, 0xda, 0xab,
++		0x43, 0xc5, 0x35, 0xca, 0x87, 0xdd, 0xd1, 0xbb,
++		0xc3, 0xbd, 0xa9, 0x67, 0x77, 0x06, 0x8c, 0xb5,
++	}
++	if !bytes.Equal(request80, want80) {
++		t.Fatalf("unexpected 0x80 auth request: got %x, want %x", request80, want80)
++	}
++
++	challenge82 := []byte{0x01, 0x23, 0x45, 0x67}
++	request82, err := cmccAuthenticationRequest(cmccProtocol82, cmccTestUsername, cmccTestPassword, challenge82)
++	if err != nil {
++		t.Fatal(err)
++	}
++	want82 := []byte{
++		0x01, 0x09, 't', 'e', 's', 't', '-', 'u', 's', 'e', 'r', 0x20,
++		0x8b, 0xa8, 0x6e, 0x99, 0x20, 0x1d, 0xeb, 0xfb,
++		0x96, 0xf5, 0xfa, 0xa5, 0x5b, 0x63, 0x85, 0x48,
++		0x91, 0xda, 0xf0, 0x34, 0x9b, 0x59, 0x88, 0x70,
++		0xb7, 0x0f, 0x96, 0x60, 0x92, 0x8c, 0x99, 0xa7,
++		0x14, 0x01, 0x01, 0x01, 0x02, 0x04, 0x00, 0x00, 0x00, 0x00,
++		0x03, 0x02, 0x27, 0x10, 0x04, 0x01, 0x01, 0x05, 0x02, 0x00, 0x04,
++	}
++	if !bytes.Equal(request82, want82) {
++		t.Fatalf("unexpected 0x82 auth request: got %x, want %x", request82, want82)
++	}
++}
++
++func TestCMCCClientHandshake80(t *testing.T) {
++	testCMCCClientHandshake(t, cmccProtocol80)
++}
++
++func TestCMCCClientHandshake82(t *testing.T) {
++	testCMCCClientHandshake(t, cmccProtocol82)
++}
++
++func TestCMCCClientHandshakeRejectsAuthentication(t *testing.T) {
++	client, server := gonet.Pipe()
++	defer client.Close()
++	defer server.Close()
++	setCMCCPipeDeadline(t, client, server)
++
++	done := make(chan error, 1)
++	go func() {
++		defer close(done)
++		if got, err := readCMCCBytes(server, 3); err != nil {
++			done <- err
++			return
++		} else if !bytes.Equal(got, []byte{socks5Version, 0x01, byte(cmccProtocol80)}) {
++			done <- fmt.Errorf("unexpected negotiation: %x", got)
++			return
++		}
++		if err := writeCMCCChunks(server, []byte{socks5Version}, []byte{0x7a}); err != nil {
++			done <- err
++			return
++		}
++		if _, err := readCMCCBytes(server, 1+1+len(cmccTestUsername)+1+sha256Size); err != nil {
++			done <- err
++			return
++		}
++		_, err := server.Write([]byte{0x01, 0x01})
++		done <- err
++	}()
++
++	_, err := cmccClientHandshake(cmccTestRequest(), client, cmccXORWriter{Writer: client}, cmccProtocol80)
++	if err == nil || !strings.Contains(err.Error(), "rejects account") {
++		t.Fatalf("authentication rejection error = %v", err)
++	}
++	if err := <-done; err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestCMCCClientHandshakeRejectsUDP(t *testing.T) {
++	request := cmccTestRequest()
++	request.Command = protocol.RequestCommandUDP
++	if _, err := cmccClientHandshake(request, bytes.NewReader(nil), io.Discard, cmccProtocol80); err == nil || !strings.Contains(err.Error(), "UDP") {
++		t.Fatalf("UDP request error = %v", err)
++	}
++}
++
++func TestCMCCXORWriterRestoresPayload(t *testing.T) {
++	payload := []byte{0x00, 0x5a, 0xff}
++	wantPayload := append([]byte(nil), payload...)
++	var written bytes.Buffer
++	if n, err := (cmccXORWriter{Writer: &written}).Write(payload); err != nil || n != len(payload) {
++		t.Fatalf("Write() = (%d, %v)", n, err)
++	}
++	if !bytes.Equal(payload, wantPayload) {
++		t.Fatalf("Write() changed caller buffer: got %x, want %x", payload, wantPayload)
++	}
++	if got, want := written.Bytes(), []byte{0xff, 0xa5, 0x00}; !bytes.Equal(got, want) {
++		t.Fatalf("XOR bytes = %x, want %x", got, want)
++	}
++}
++
++const sha256Size = 32
++
++func testCMCCClientHandshake(t *testing.T, mode cmccProtocol) {
++	t.Helper()
++	client, server := gonet.Pipe()
++	defer client.Close()
++	defer server.Close()
++	setCMCCPipeDeadline(t, client, server)
++
++	done := make(chan error, 1)
++	go func() {
++		defer close(done)
++		done <- serveCMCCHandshake(server, mode)
++	}()
++
++	if _, err := cmccClientHandshake(cmccTestRequest(), client, cmccXORWriter{Writer: client}, mode); err != nil {
++		t.Fatal(err)
++	}
++	payload := []byte("ping")
++	if _, err := (cmccXORWriter{Writer: client}).Write(payload); err != nil {
++		t.Fatal(err)
++	}
++	if !bytes.Equal(payload, []byte("ping")) {
++		t.Fatalf("data writer changed payload: %q", payload)
++	}
++	if err := <-done; err != nil {
++		t.Fatal(err)
++	}
++}
++
++func cmccTestRequest() *protocol.RequestHeader {
++	return &protocol.RequestHeader{
++		Version: socks5Version,
++		Command: protocol.RequestCommandTCP,
++		Address: net.DomainAddress("example.com"),
++		Port:    443,
++		User: &protocol.MemoryUser{
++			Account: &Account{Username: cmccTestUsername, Password: cmccTestPassword},
++		},
++	}
++}
++
++func serveCMCCHandshake(server gonet.Conn, mode cmccProtocol) error {
++	got, err := readCMCCBytes(server, 3)
++	if err != nil {
++		return err
++	}
++	if want := []byte{socks5Version, 0x01, byte(mode)}; !bytes.Equal(got, want) {
++		return fmt.Errorf("unexpected CMCC negotiation: got %x, want %x", got, want)
++	}
++
++	challenge := []byte{0x7a}
++	if mode == cmccProtocol82 {
++		challenge = []byte{0x01, 0x23, 0x45, 0x67}
++		if err := writeCMCCChunks(server, []byte{socks5Version}, append([]byte{byte(mode), challenge[0]}, challenge[1:]...)); err != nil {
++			return err
++		}
++	} else if err := writeCMCCChunks(server, []byte{socks5Version}, challenge); err != nil {
++		return err
++	}
++
++	authLength := 1 + 1 + len(cmccTestUsername) + 1 + sha256Size
++	if mode == cmccProtocol82 {
++		authLength += len(cmcc82FixedData)
++	}
++	got, err = readCMCCBytes(server, authLength)
++	if err != nil {
++		return err
++	}
++	want, err := cmccAuthenticationRequest(mode, cmccTestUsername, cmccTestPassword, challenge)
++	if err != nil {
++		return err
++	}
++	if !bytes.Equal(got, want) {
++		return fmt.Errorf("unexpected CMCC auth request: got %x, want %x", got, want)
++	}
++	if err := writeCMCCChunks(server, []byte{0x01}, []byte{0x00}); err != nil {
++		return err
++	}
++
++	got, err = readCMCCBytes(server, len([]byte{0x05, 0x01, 0x00, 0x03, 0x0b})+len("example.com")+2)
++	if err != nil {
++		return err
++	}
++	want = []byte{0x05, 0x01, 0x00, 0x03, 0x0b, 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 'c', 'o', 'm', 0x01, 0xbb}
++	if !bytes.Equal(got, want) {
++		return fmt.Errorf("unexpected CMCC CONNECT: got %x, want %x", got, want)
++	}
++	if err := writeCMCCChunks(server, []byte{0x05, 0x00, 0x00}, []byte{0x01, 127, 0, 0, 1, 0, 0}); err != nil {
++		return err
++	}
++
++	got, err = readCMCCBytes(server, len("ping"))
++	if err != nil {
++		return err
++	}
++	if !bytes.Equal(got, []byte("ping")) {
++		return fmt.Errorf("unexpected CMCC uplink payload: %q", got)
++	}
++	return nil
++}
++
++func readCMCCBytes(reader io.Reader, length int) ([]byte, error) {
++	payload := make([]byte, length)
++	if _, err := io.ReadFull(reader, payload); err != nil {
++		return nil, err
++	}
++	for i := range payload {
++		payload[i] ^= 0xff
++	}
++	return payload, nil
++}
++
++func writeCMCCChunks(writer io.Writer, chunks ...[]byte) error {
++	for _, chunk := range chunks {
++		if _, err := writer.Write(chunk); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++func setCMCCPipeDeadline(t *testing.T, conns ...gonet.Conn) {
++	t.Helper()
++	deadline := time.Now().Add(5 * time.Second)
++	for _, conn := range conns {
++		if err := conn.SetDeadline(deadline); err != nil {
++			t.Fatal(err)
++		}
++	}
++}

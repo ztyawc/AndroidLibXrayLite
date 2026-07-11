@@ -1,0 +1,233 @@
+diff --git a/proxy/http/client.go b/proxy/http/client.go
+index 0e50edba..ac1e4d18 100644
+--- a/proxy/http/client.go
++++ b/proxy/http/client.go
+@@ -10,0 +11 @@ import (
++	"strings"
+@@ -172,8 +173 @@ func fillRequestHeader(ctx context.Context, header []*Header) ([]*Header, error) {
+-	inbound := session.InboundFromContext(ctx)
+-	outbounds := session.OutboundsFromContext(ctx)
+-	ob := outbounds[len(outbounds)-1]
+-
+-	if inbound == nil || ob == nil {
+-		return nil, errors.New("missing inbound or outbound metadata from context")
+-	}
+-
++	filled := make([]*Header, len(header))
+@@ -183,6 +177,2 @@ func fillRequestHeader(ctx context.Context, header []*Header) ([]*Header, error) {
+-	}{
+-		Source: inbound.Source,
+-		Target: ob.Target,
+-	}
+-
+-	filled := make([]*Header, len(header))
++	}{}
++	metadataLoaded := false
+@@ -189,0 +180,5 @@ func fillRequestHeader(ctx context.Context, header []*Header) ([]*Header, error) {
++		if !strings.Contains(h.Value, "{{") {
++			filled[i] = &Header{Key: h.Key, Value: h.Value}
++			continue
++		}
++
+@@ -193,0 +189,10 @@ func fillRequestHeader(ctx context.Context, header []*Header) ([]*Header, error) {
++		if !metadataLoaded {
++			inbound := session.InboundFromContext(ctx)
++			outbounds := session.OutboundsFromContext(ctx)
++			if inbound == nil || len(outbounds) == 0 || outbounds[len(outbounds)-1] == nil {
++				return nil, errors.New("missing inbound or outbound metadata from context")
++			}
++			data.Source = inbound.Source
++			data.Target = outbounds[len(outbounds)-1].Target
++			metadataLoaded = true
++		}
+@@ -205,2 +210 @@ func fillRequestHeader(ctx context.Context, header []*Header) ([]*Header, error) {
+-// setUpHTTPTunnel will create a socket tunnel via HTTP CONNECT method
+-func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, user *protocol.MemoryUser, dialer internet.Dialer, header []*Header, firstPayload []byte) (net.Conn, error) {
++func newHTTPConnectRequest(target string, user *protocol.MemoryUser, header []*Header) (*http.Request, string) {
+@@ -219,0 +224 @@ func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, u
++	customHost := ""
+@@ -220,0 +226,4 @@ func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, u
++		if strings.EqualFold(h.Key, "Host") {
++			customHost = h.Value
++			continue
++		}
+@@ -222,0 +232,7 @@ func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, u
++	if customHost != "" {
++		// net/http normally derives CONNECT's request-target from Request.Host.
++		// Preserve the real target in URL.Opaque so a custom Host header only
++		// changes the H1 Host line, not the CONNECT request-target.
++		req.URL.Opaque = target
++		req.Host = customHost
++	}
+@@ -223,0 +240,6 @@ func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, u
++	return req, customHost
++}
++
++// setUpHTTPTunnel will create a socket tunnel via HTTP CONNECT method
++func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, user *protocol.MemoryUser, dialer internet.Dialer, header []*Header, firstPayload []byte) (net.Conn, error) {
++	req, customHost := newHTTPConnectRequest(target, user, header)
+@@ -286,0 +309,3 @@ func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, u
++			if customHost != "" {
++				return nil, errors.New("custom Host header is only supported by HTTP/1.1 CONNECT; HTTP/2 CONNECT uses :authority as the tunnel target")
++			}
+@@ -321,0 +347,4 @@ func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, u
++		if customHost != "" {
++			rawConn.Close()
++			return nil, errors.New("custom Host header is only supported by HTTP/1.1 CONNECT; HTTP/2 CONNECT uses :authority as the tunnel target")
++		}
+diff --git a/proxy/http/client_test.go b/proxy/http/client_test.go
+new file mode 100644
+index 00000000..e8889c6a
+--- /dev/null
++++ b/proxy/http/client_test.go
+@@ -0,0 +1,150 @@
++package http
++
++import (
++	"bufio"
++	"context"
++	"fmt"
++	gonet "net"
++	"net/textproto"
++	"testing"
++
++	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/internet/stat"
++)
++
++type capturedConnectRequest struct {
++	requestLine string
++	headers     textproto.MIMEHeader
++}
++
++type pipeDialer struct {
++	serverConn chan gonet.Conn
++}
++
++func (d *pipeDialer) Dial(context.Context, xnet.Destination) (stat.Connection, error) {
++	client, server := gonet.Pipe()
++	d.serverConn <- server
++	return client, nil
++}
++
++func (d *pipeDialer) DestIpAddress() xnet.IP {
++	return nil
++}
++
++func (d *pipeDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
++
++var _ internet.Dialer = (*pipeDialer)(nil)
++
++func readConnectRequest(dialer *pipeDialer) (*capturedConnectRequest, error) {
++	server := <-dialer.serverConn
++	defer func() {
++		_ = server.Close()
++	}()
++
++	reader := bufio.NewReader(server)
++	tp := textproto.NewReader(reader)
++	requestLine, err := tp.ReadLine()
++	if err != nil {
++		return nil, fmt.Errorf("read CONNECT request line: %w", err)
++	}
++	headers, err := tp.ReadMIMEHeader()
++	if err != nil {
++		return nil, fmt.Errorf("read CONNECT request headers: %w", err)
++	}
++	if _, err := server.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n")); err != nil {
++		return nil, fmt.Errorf("write CONNECT response: %w", err)
++	}
++	return &capturedConnectRequest{
++		requestLine: requestLine,
++		headers:     headers,
++	}, nil
++}
++
++func TestHTTP1ConnectCustomHostHeader(t *testing.T) {
++	dialer := &pipeDialer{serverConn: make(chan gonet.Conn, 1)}
++	type connectResult struct {
++		request *capturedConnectRequest
++		err     error
++	}
++	requestCh := make(chan connectResult, 1)
++	go func() {
++		request, err := readConnectRequest(dialer)
++		requestCh <- connectResult{request: request, err: err}
++	}()
++
++	header, err := fillRequestHeader(
++		context.Background(),
++		[]*Header{
++			{Key: "Host", Value: "custom-header.example"},
++			{Key: "X-Test-Auth", Value: "test-token"},
++		},
++	)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	conn, err := setUpHTTPTunnel(
++		context.Background(),
++		xnet.TCPDestination(xnet.DomainAddress("proxy.example"), 443),
++		"target.example:443",
++		nil,
++		dialer,
++		header,
++		nil,
++	)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = conn.Close()
++
++	captured := <-requestCh
++	if captured.err != nil {
++		t.Fatal(captured.err)
++	}
++	req := captured.request
++	if req == nil {
++		t.Fatal("CONNECT request was not captured")
++	}
++	if req.requestLine != "CONNECT target.example:443 HTTP/1.1" {
++		t.Fatalf("unexpected CONNECT request line: got %q, want %q", req.requestLine, "CONNECT target.example:443 HTTP/1.1")
++	}
++	if got := req.headers.Get("Host"); got != "custom-header.example" {
++		t.Fatalf("unexpected Host header: got %q, want %q", got, "custom-header.example")
++	}
++	if got := req.headers.Get("X-Test-Auth"); got != "test-token" {
++		t.Fatalf("unexpected X-Test-Auth header: got %q, want %q", got, "test-token")
++	}
++}
++
++func TestFillRequestHeaderRequiresMetadataForTemplates(t *testing.T) {
++	_, err := fillRequestHeader(context.Background(), []*Header{{Key: "X-Source", Value: "{{.Source}}"}})
++	if err == nil {
++		t.Fatal("template header without session metadata must fail")
++	}
++}
++
++func TestHTTPConnectRequestWithoutCustomHostKeepsOriginalURL(t *testing.T) {
++	req, customHost := newHTTPConnectRequest(
++		"target.example:443",
++		nil,
++		[]*Header{{Key: "X-Test-Auth", Value: "test-token"}},
++	)
++
++	if customHost != "" {
++		t.Fatalf("unexpected custom Host: %q", customHost)
++	}
++	if req.URL.Host != "target.example:443" {
++		t.Fatalf("unexpected URL host: got %q", req.URL.Host)
++	}
++	if req.URL.Opaque != "" {
++		t.Fatalf("URL.Opaque must remain empty without a custom Host: got %q", req.URL.Opaque)
++	}
++	if req.Host != "target.example:443" {
++		t.Fatalf("unexpected request Host: got %q", req.Host)
++	}
++	if got := req.Header.Get("X-Test-Auth"); got != "test-token" {
++		t.Fatalf("unexpected X-Test-Auth header: got %q", got)
++	}
++}
