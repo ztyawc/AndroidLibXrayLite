@@ -8,10 +8,10 @@ on:
         type: string
   pull_request:
     branches:
-      - main
+      - codex/telecom-private-socks
   push:
     branches:
-      - main
+      - codex/telecom-private-socks
 
 jobs:
   build:
