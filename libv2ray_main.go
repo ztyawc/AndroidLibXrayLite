@@ -35,7 +35,7 @@ const (
 	xudpBaseKey          = "xray.xudp.basekey"
 	tunFdKey             = "xray.tun.fd"
 	browserDialerAddress = "xray.browser.dialer"
-	libVersion           = 38 // Library version, update here only
+	libVersion           = 39 // Library version, update here only
 )
 
 // CoreController represents a controller for managing Xray core instance lifecycle
@@ -339,21 +339,23 @@ func measureInstDelay(ctx context.Context, inst *core.Instance, url string) (int
 		return -1, errors.New("core instance is nil")
 	}
 
+	if url == "" {
+		url = "https://www.google.com/generate_204"
+	}
+
 	tr := newDelayTestTransport(inst)
-	defer tr.CloseIdleConnections()
 
 	client := &http.Client{
 		Transport: tr,
 		Timeout:   12 * time.Second,
 	}
 
-	if url == "" {
-		url = "https://www.google.com/generate_204"
-	}
-
 	var minDuration int64 = -1
 	success := false
 	var lastErr error
+
+	// Close idle connections to ensure the temporary instance can be closed safely
+	defer tr.CloseIdleConnections()
 
 	// Add exception handling and increase retry attempts
 	const attempts = 2
@@ -371,7 +373,8 @@ func measureInstDelay(ctx context.Context, inst *core.Instance, url string) (int
 
 		req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 		if err != nil {
-			return -1, fmt.Errorf("failed to create HTTP request: %w", err)
+			lastErr = fmt.Errorf("failed to create HTTP request: %w", err)
+			continue
 		}
 
 		start := time.Now()
@@ -381,17 +384,21 @@ func measureInstDelay(ctx context.Context, inst *core.Instance, url string) (int
 			continue
 		}
 
+		// Fully consume and close every response before reusing the tunnel or
+		// stopping the temporary Xray instance. This incorporates upstream's
+		// request-lifecycle fix while retaining the private SOCKS retry wrapper.
+		bodyErr := drainAndCloseResponseBody(resp)
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
-			if err := drainAndCloseResponseBody(resp); err != nil {
-				lastErr = err
+			if bodyErr != nil {
+				lastErr = bodyErr
 			} else {
 				lastErr = fmt.Errorf("invalid status: %s", resp.Status)
 			}
 			continue
 		}
 
-		if err := drainAndCloseResponseBody(resp); err != nil {
-			lastErr = err
+		if bodyErr != nil {
+			lastErr = bodyErr
 			continue
 		}
 
