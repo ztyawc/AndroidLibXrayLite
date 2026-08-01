@@ -9,7 +9,7 @@ readonly MODULE_DIR="$BUILD_DIR/androidlib"
 readonly HTTP_PATCH_FILE="$ROOT_DIR/patches/xray-core-http-connect-custom-host.patch"
 readonly CMCC_SOCKS_PATCH_FILE="$ROOT_DIR/patches/xray-core-cmcc-private-socks.patch"
 readonly XRAY_REPOSITORY="https://github.com/autorepobot/xray-core.git"
-readonly XRAY_COMMIT="50c452881eb946e23c4098f9c288447e9d36345c"
+readonly XRAY_COMMIT="5ca6f4b7d4dc20a881d4330e498892697627ec0c"
 readonly GEOIP_ONLY_CN_PRIVATE="geoip-only-cn-private.dat"
 readonly GEOIP_ONLY_CN_PRIVATE_URL="https://raw.githubusercontent.com/Loyalsoldier/geoip/release/$GEOIP_ONLY_CN_PRIVATE"
 # The app build uses the default sibling path; standalone CI can override it.
