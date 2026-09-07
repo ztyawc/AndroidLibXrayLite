@@ -34,3 +34,39 @@ func TestDelayTestConnReportsNoBytesForClosedPipe(t *testing.T) {
 		t.Fatalf("closed pipe must report zero written bytes: got %d", n)
 	}
 }
+
+type callbackRecorder struct {
+	events []string
+}
+
+func (c *callbackRecorder) Startup() int {
+	return 0
+}
+
+func (c *callbackRecorder) Shutdown() int {
+	c.events = append(c.events, "shutdown")
+	return 0
+}
+
+func (c *callbackRecorder) OnEmitStatus(_ int, _ string) int {
+	c.events = append(c.events, "status")
+	return 0
+}
+
+func TestStopLoopSignalsShutdownBeforeStatus(t *testing.T) {
+	callback := &callbackRecorder{}
+	controller := &CoreController{
+		CallbackHandler: callback,
+		IsRunning:       true,
+	}
+
+	if err := controller.StopLoop(); err != nil {
+		t.Fatalf("StopLoop returned an error: %v", err)
+	}
+	if controller.IsRunning {
+		t.Fatal("StopLoop must mark the controller as stopped")
+	}
+	if len(callback.events) != 2 || callback.events[0] != "shutdown" || callback.events[1] != "status" {
+		t.Fatalf("unexpected callback sequence: %#v", callback.events)
+	}
+}
