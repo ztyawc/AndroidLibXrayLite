@@ -18,6 +18,12 @@ import (
 	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 )
 
+const (
+	delayTestTimeout       = 5 * time.Second
+	delayTLSHandshakeLimit = 4 * time.Second
+	delayResponseLimit     = 4 * time.Second
+)
+
 // QueryAllOutboundTrafficStats retrieves and resets all outbound traffic counters.
 // Returns a single-line text in format: tag,direction,value;tag,direction,value;
 // Returns an empty string if the stats manager is not initialized or no counters exist.
@@ -52,14 +58,56 @@ func (x *CoreController) QueryAllOutboundTrafficStats() string {
 	return b.String()
 }
 
-// MeasureDelay measures network latency to a specified URL through the current core instance
-// Uses a 12-second timeout context and returns the round-trip time in milliseconds
-// An error is returned if the connection fails or returns an unexpected status
+// CancelMeasureDelay aborts every in-flight MeasureDelay request immediately.
+func (x *CoreController) CancelMeasureDelay() {
+	x.delayMutex.Lock()
+	cancels := make([]context.CancelFunc, 0, len(x.delayCancels))
+	for id, cancel := range x.delayCancels {
+		cancels = append(cancels, cancel)
+		delete(x.delayCancels, id)
+	}
+	x.delayMutex.Unlock()
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
+func (x *CoreController) newDelayContext(timeout time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	x.delayMutex.Lock()
+	if x.delayCancels == nil {
+		x.delayCancels = make(map[uint64]context.CancelFunc)
+	}
+	x.delaySeq++
+	id := x.delaySeq
+	x.delayCancels[id] = cancel
+	x.delayMutex.Unlock()
+
+	return ctx, func() {
+		x.delayMutex.Lock()
+		delete(x.delayCancels, id)
+		x.delayMutex.Unlock()
+		cancel()
+	}
+}
+
+// MeasureDelay measures network latency to a specified URL through the current core instance.
+// Cancels any superseded probe and bounds the measurement to delayTestTimeout.
 func (x *CoreController) MeasureDelay(url string) (int64, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	x.coreMutex.Lock()
+	running := x.IsRunning
+	inst := x.coreInstance
+	x.coreMutex.Unlock()
+	if !running || inst == nil {
+		return -1, errors.New("core instance is nil")
+	}
+
+	x.CancelMeasureDelay()
+	ctx, cancel := x.newDelayContext(delayTestTimeout)
 	defer cancel()
 
-	return measureInstDelay(ctx, x.coreInstance, url)
+	return measureInstDelay(ctx, inst, url)
 }
 
 // MeasureOutboundDelay measures the outbound delay for a given configuration and URL
@@ -89,12 +137,16 @@ func MeasureOutboundDelay(ConfigureFileContent string, url string) (int64, error
 		return -1, fmt.Errorf("startup failed: %w", err)
 	}
 	defer inst.Close()
-	return measureInstDelay(context.Background(), inst, url)
+
+	ctx, cancel := context.WithTimeout(context.Background(), delayTestTimeout)
+	defer cancel()
+	return measureInstDelay(ctx, inst, url)
 }
 
 func newDelayTestTransport(inst *core.Instance) *http.Transport {
 	return &http.Transport{
-		TLSHandshakeTimeout: 6 * time.Second,
+		TLSHandshakeTimeout:   delayTLSHandshakeLimit,
+		ResponseHeaderTimeout: delayResponseLimit,
 		// The first sample establishes the tunnel; the second measures a healthy
 		// reused tunnel, matching v2rayNG's established latency semantics.
 		DisableKeepAlives: false,
@@ -143,28 +195,41 @@ func drainAndCloseResponseBody(resp *http.Response) error {
 	return nil
 }
 
+func isDelayTimeout(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 // measureInstDelay measures the delay for an instance to a given URL
 func measureInstDelay(ctx context.Context, inst *core.Instance, url string) (int64, error) {
 	if inst == nil {
 		return -1, errors.New("core instance is nil")
 	}
 
-	if url == "" {
-		url = "https://www.google.com/generate_204"
-	}
-
 	tr := newDelayTestTransport(inst)
+	defer tr.CloseIdleConnections()
+	stopIdle := context.AfterFunc(ctx, tr.CloseIdleConnections)
+	defer stopIdle()
 
 	client := &http.Client{
 		Transport: tr,
-		Timeout:   12 * time.Second,
+		Timeout:   delayTestTimeout,
+	}
+
+	return measureDelayWithClient(ctx, client, url)
+}
+
+func measureDelayWithClient(ctx context.Context, client *http.Client, url string) (int64, error) {
+	if url == "" {
+		url = "https://www.google.com/generate_204"
 	}
 
 	var minDuration int64 = -1
 	success := false
 	var lastErr error
-
-	defer tr.CloseIdleConnections()
 
 	const attempts = 2
 	for i := 0; i < attempts; i++ {
@@ -187,6 +252,10 @@ func measureInstDelay(ctx context.Context, inst *core.Instance, url string) (int
 		resp, err := client.Do(req)
 		if err != nil {
 			lastErr = err
+			// Do not burn a second timeout window when the tunnel is unreachable or cancelled.
+			if ctx.Err() != nil || isDelayTimeout(err) {
+				break
+			}
 			continue
 		}
 

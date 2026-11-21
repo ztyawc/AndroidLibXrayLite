@@ -1,6 +1,7 @@
 package libv2ray
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log"
@@ -38,6 +39,9 @@ type CoreController struct {
 	coreMutex       sync.Mutex
 	coreInstance    *core.Instance
 	IsRunning       bool
+	delayMutex      sync.Mutex
+	delayCancels    map[uint64]context.CancelFunc
+	delaySeq        uint64
 }
 
 // CoreCallbackHandler defines interface for receiving callbacks and notifications from the core service
@@ -149,6 +153,7 @@ func ReconcileBrowserDialer(dialerAddr string) {
 
 // doShutdown shuts down the Xray instance and cleans up resources
 func (x *CoreController) doShutdown() {
+	x.CancelMeasureDelay()
 	if x.coreInstance != nil {
 		if err := x.coreInstance.Close(); err != nil {
 			log.Printf("core shutdown error: %v", err)
@@ -176,7 +181,7 @@ func (x *CoreController) doStartLoop(configContent string) error {
 	log.Println("starting core...")
 	x.IsRunning = true
 	if err := x.coreInstance.Start(); err != nil {
-		x.IsRunning = false
+		x.doShutdown()
 		return fmt.Errorf("startup failed: %w", err)
 	}
 
